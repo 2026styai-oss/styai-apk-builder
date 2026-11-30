@@ -1,3 +1,5 @@
+# STY AI automatically synchronizes this managed workflow to its configured APK builder repo on main.
+# Keep project keys in project_env; adding a VITE_* key never requires another workflow input.
 name: build-apk
 on:
   workflow_dispatch:
@@ -9,20 +11,9 @@ on:
       source_zip_url: { required: true }
       webhook_url: { required: true }
       webhook_token: { required: true }
-      VITE_FIREBASE_API_KEY: { required: false, default: "" }
-      VITE_FIREBASE_AUTH_DOMAIN: { required: false, default: "" }
-      VITE_FIREBASE_PROJECT_ID: { required: false, default: "" }
-      VITE_FIREBASE_STORAGE_BUCKET: { required: false, default: "" }
-      VITE_FIREBASE_MESSAGING_SENDER_ID: { required: false, default: "" }
-      VITE_FIREBASE_APP_ID: { required: false, default: "" }
-      VITE_FIREBASE_MEASUREMENT_ID: { required: false, default: "" }
-      VITE_SUPABASE_URL: { required: false, default: "" }
-      VITE_SUPABASE_ANON_KEY: { required: false, default: "" }
-      VITE_SUPABASE_PUBLISHABLE_KEY: { required: false, default: "" }
-      VITE_GOOGLE_CLIENT_ID: { required: false, default: "" }
-      VITE_GOOGLE_MAPS_API_KEY: { required: false, default: "" }
-      VITE_GROQ_API_KEY: { required: false, default: "" }
-      VITE_OPENROUTER_API_KEY: { required: false, default: "" }
+      # Server validates only reachable, active frontend features; unused services need no keys.
+      # JSON object containing only this project's non-empty, trimmed VITE_* values ({} is valid).
+      project_env: { required: true, type: string }
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -38,26 +29,37 @@ jobs:
         run: |
           curl -fsSL "${{ inputs.source_zip_url }}" -o src.zip
           mkdir app && cd app && unzip -q ../src.zip
+      - name: Apply this project's public environment
+        working-directory: app
+        env:
+          PROJECT_ENV_JSON: ${{ inputs.project_env }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          const parsed = JSON.parse(process.env.PROJECT_ENV_JSON || "{}");
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            throw new Error("project_env must be a JSON object");
+          }
+          for (const name of fs.readdirSync(".")) {
+            if (/^\.env(?:\.|$)/.test(name) && name !== ".env.example") fs.rmSync(name);
+          }
+          const lines = [];
+          for (const [key, rawValue] of Object.entries(parsed)) {
+            if (!/^VITE_[A-Z0-9_]+$/.test(key)) throw new Error(`Invalid environment name: ${key}`);
+            if (typeof rawValue !== "string") throw new Error(`Invalid environment value: ${key}`);
+            const value = rawValue.trim();
+            if (value) lines.push(`${key}=${JSON.stringify(value)}`);
+          }
+          fs.writeFileSync(".env.local", lines.length ? `${lines.join("\n")}\n` : "");
+          NODE
       - name: Build web + wrap with Capacitor
         working-directory: app
         env:
           APP_NAME: ${{ inputs.app_name }}
           APP_ID: ${{ inputs.package_id }}
-          VITE_FIREBASE_API_KEY: ${{ inputs.VITE_FIREBASE_API_KEY }}
-          VITE_FIREBASE_AUTH_DOMAIN: ${{ inputs.VITE_FIREBASE_AUTH_DOMAIN }}
-          VITE_FIREBASE_PROJECT_ID: ${{ inputs.VITE_FIREBASE_PROJECT_ID }}
-          VITE_FIREBASE_STORAGE_BUCKET: ${{ inputs.VITE_FIREBASE_STORAGE_BUCKET }}
-          VITE_FIREBASE_MESSAGING_SENDER_ID: ${{ inputs.VITE_FIREBASE_MESSAGING_SENDER_ID }}
-          VITE_FIREBASE_APP_ID: ${{ inputs.VITE_FIREBASE_APP_ID }}
-          VITE_FIREBASE_MEASUREMENT_ID: ${{ inputs.VITE_FIREBASE_MEASUREMENT_ID }}
-          VITE_SUPABASE_URL: ${{ inputs.VITE_SUPABASE_URL }}
-          VITE_SUPABASE_ANON_KEY: ${{ inputs.VITE_SUPABASE_ANON_KEY }}
-          VITE_SUPABASE_PUBLISHABLE_KEY: ${{ inputs.VITE_SUPABASE_PUBLISHABLE_KEY }}
-          VITE_GOOGLE_CLIENT_ID: ${{ inputs.VITE_GOOGLE_CLIENT_ID }}
-          VITE_GOOGLE_MAPS_API_KEY: ${{ inputs.VITE_GOOGLE_MAPS_API_KEY }}
-          VITE_GROQ_API_KEY: ${{ inputs.VITE_GROQ_API_KEY }}
-          VITE_OPENROUTER_API_KEY: ${{ inputs.VITE_OPENROUTER_API_KEY }}
         run: |
+          # Prevent runner-level VITE values from overriding this project's own .env.local.
+          for key in $(compgen -e | grep '^VITE_' || true); do unset "$key"; done
           [ -f package.json ] || echo '{"name":"app","private":true,"type":"module","scripts":{"build":"vite build"}}' > package.json
           npm install --no-audit --no-fund
           npm install --no-audit --no-fund -D vite @vitejs/plugin-react @capacitor/cli @capacitor/core @capacitor/android
@@ -65,17 +67,15 @@ jobs:
           npx cap init "$APP_NAME" "$APP_ID" --web-dir dist
           npx cap add android
           npx cap sync android
-          cat << 'EOF' >> android/app/build.gradle
-
-          configurations.all {
-              resolutionStrategy {
-                  force 'org.jetbrains.kotlin:kotlin-stdlib:1.8.22'
-                  force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22'
-                  force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22'
-              }
-          }
-          EOF
-          cd android && chmod +x gradlew && ./gradlew assembleDebug --no-daemon
+          echo "" >> android/app/build.gradle
+          echo "configurations.all {" >> android/app/build.gradle
+          echo "    resolutionStrategy {" >> android/app/build.gradle
+          echo "        force 'org.jetbrains.kotlin:kotlin-stdlib:1.8.22'" >> android/app/build.gradle
+          echo "        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk7:1.8.22'" >> android/app/build.gradle
+          echo "        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22'" >> android/app/build.gradle
+          echo "    }" >> android/app/build.gradle
+          echo "}" >> android/app/build.gradle
+          cd android && chmod +x gradlew && ./gradlew assembleDebug
       - name: Upload APK to STY AI
         if: success()
         run: |
