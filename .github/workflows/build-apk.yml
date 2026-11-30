@@ -21,7 +21,6 @@ jobs:
         with: { node-version: 20 }
       - uses: actions/setup-java@v4
         with: { distribution: temurin, java-version: 17 }
-      - uses: android-actions/setup-android@v3
       - name: Fetch source
         run: |
           curl -fsSL "${{ inputs.source_zip_url }}" -o src.zip
