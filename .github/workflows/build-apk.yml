@@ -1,56 +1,54 @@
-name: Build Android APK
-
+# Copy this file into the GitHub repo named by GITHUB_REPO_OWNER/GITHUB_REPO_NAME (branch: main).
+name: build-apk
 on:
   workflow_dispatch:
     inputs:
-      project_id:
-        required: true
-      app_name:
-        required: true
-      package_id:
-        required: true
-      source_zip_url:
-        required: true
-      webhook_url:
-        required: true
-
+      project_id: { required: true }
+      build_id: { required: true }
+      app_name: { required: true }
+      package_id: { required: true }
+      source_zip_url: { required: true }
+      webhook_url: { required: true }
+      webhook_token: { required: true }
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
-      - name: Setup Node & Java
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
+      - name: Mask token
+        run: echo "::add-mask::${{ inputs.webhook_token }}"
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
       - uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Download & Extract User Project
+        with: { distribution: temurin, java-version: 17 }
+      - uses: android-actions/setup-android@v3
+      - name: Fetch source
         run: |
-          curl -L "${{ github.event.inputs.source_zip_url }}" -o project.zip
-          unzip project.zip -d app
-
-      - name: Install Dependencies & Build Web
-        working-directory: ./app
+          curl -fsSL "${{ inputs.source_zip_url }}" -o src.zip
+          mkdir app && cd app && unzip -q ../src.zip
+      - name: Build web + wrap with Capacitor
+        working-directory: app
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+          APP_ID: ${{ inputs.package_id }}
         run: |
-          npm install
-          npm run build
-
-      - name: Setup Capacitor & Build APK
-        working-directory: ./app
-        run: |
-          npm install @capacitor/core @capacitor/cli @capacitor/android
-          npx cap init "${{ github.event.inputs.app_name }}" "${{ github.event.inputs.package_id }}" --web-dir=dist
+          [ -f package.json ] || echo '{"name":"app","private":true,"type":"module","scripts":{"build":"vite build"}}' > package.json
+          npm install --no-audit --no-fund
+          npm install --no-audit --no-fund -D vite @vitejs/plugin-react @capacitor/cli @capacitor/core @capacitor/android
+          npx vite build --base ./ || npm run build
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir dist
           npx cap add android
           npx cap sync android
-          cd android
-          chmod +x gradlew
-          ./gradlew assembleDebug
-
-      - name: Upload APK to Supabase & Notify
+          cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - name: Upload APK to STY AI
+        if: success()
         run: |
-          curl -X POST "${{ github.event.inputs.webhook_url }}" \
-            -F "project_id=${{ github.event.inputs.project_id }}" \
-            -F "apk=@./app/android/app/build/outputs/apk/debug/app-debug.apk"
+          curl -fsS -X POST "${{ inputs.webhook_url }}" \
+            -H "x-apk-token: ${{ inputs.webhook_token }}" \
+            -F project_id=${{ inputs.project_id }} -F build_id=${{ inputs.build_id }} \
+            -F "apk=@app/android/app/build/outputs/apk/debug/app-debug.apk;filename=app.apk"
+      - name: Report failure
+        if: failure()
+        run: |
+          curl -sS -X POST "${{ inputs.webhook_url }}" -H "x-apk-token: ${{ inputs.webhook_token }}" \
+            -F project_id=${{ inputs.project_id }} -F build_id=${{ inputs.build_id }} -F status=failed -F error="GitHub Actions build failed"
