@@ -66,9 +66,124 @@ jobs:
           [ -d node_modules/vite ] || npm install --no-audit --no-fund -D vite@7
           [ -d node_modules/@vitejs/plugin-react ] || npm install --no-audit --no-fund -D @vitejs/plugin-react@5
           npm install --no-audit --no-fund -D @capacitor/cli@8 @capacitor/core@8 @capacitor/android@8
-          npx vite build --base ./ || npm run build
+          npx vite build --base ./ || npm run build -- --base ./
           npx cap init "$APP_NAME" "$APP_ID" --web-dir dist
           npx cap add android
+          # Open straight into the project: no splash delay, and every launch surface uses the project's own background color.
+          node --input-type=module <<'NODE' || echo "Fast launch step skipped; defaults kept."
+          import fs from "node:fs";
+          const html = fs.existsSync("index.html") ? fs.readFileSync("index.html", "utf8") : "";
+          const meta = html.match(/<meta\b[^>]*name=["']theme-color["'][^>]*>/i)?.[0] ?? "";
+          const picked = meta.match(/content=["'](#[0-9a-f]{3}(?:[0-9a-f]{3})?)["']/i)?.[1] ?? "#ffffff";
+          const color = picked.length === 4 ? "#" + [...picked.slice(1)].map((c) => c + c).join("") : picked.toLowerCase();
+          for (const f of ["capacitor.config.ts", "capacitor.config.js"]) if (fs.existsSync(f)) fs.rmSync(f);
+          const cfgFile = "capacitor.config.json";
+          const cfg = fs.existsSync(cfgFile) ? JSON.parse(fs.readFileSync(cfgFile, "utf8")) : {};
+          cfg.appId = process.env.APP_ID; cfg.appName = process.env.APP_NAME; cfg.webDir = "dist";
+          cfg.backgroundColor = color;
+          cfg.android = { ...(cfg.android || {}), backgroundColor: color };
+          cfg.plugins = { ...(cfg.plugins || {}), SplashScreen: { launchShowDuration: 0, launchAutoHide: true, backgroundColor: color, showSpinner: false } };
+          fs.writeFileSync(cfgFile, JSON.stringify(cfg, null, 2));
+          const res = "android/app/src/main/res";
+          fs.mkdirSync(`${res}/values`, { recursive: true });
+          fs.writeFileSync(`${res}/values/sty_launch.xml`, `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="sty_launch_background">${color}</color>\n</resources>\n`);
+          const stylesFile = `${res}/values/styles.xml`;
+          if (fs.existsSync(stylesFile)) {
+            let styles = fs.readFileSync(stylesFile, "utf8");
+            styles = styles.replace(/<item name="android:background">@drawable\/splash<\/item>/g, '<item name="android:background">@color/sty_launch_background</item>');
+            styles = styles.replace(/(<style name="AppTheme(?:\.NoActionBar)?"[^>]*>)(?![\s\S]*?sty_launch_background[\s\S]*?<\/style>)/g, '$1\n        <item name="android:windowBackground">@color/sty_launch_background</item>');
+            fs.writeFileSync(stylesFile, styles);
+          }
+          const dist = "dist/index.html";
+          if (fs.existsSync(dist)) {
+            const page = fs.readFileSync(dist, "utf8");
+            if (!page.includes("data-sty-launch")) fs.writeFileSync(dist, page.replace(/<head([^>]*)>/i, `<head$1><style data-sty-launch>html,body{background:${color}}</style>`));
+          }
+          console.log(`Fast launch configured with background ${color}.`);
+          NODE
+          # Use the project's own logo as the Android launcher icon instead of the default Capacitor icon.
+          npm install --no-audit --no-fund --no-save sharp@0.34 || true
+          node --input-type=module <<'NODE' || echo "Project icon step skipped; default icon kept."
+          import fs from "node:fs";
+          import path from "node:path";
+          const sharp = (await import("sharp")).default;
+          const exts = /\.(png|jpe?g|webp|svg)$/i;
+          const candidates = [];
+          if (fs.existsSync("index.html")) {
+            const html = fs.readFileSync("index.html", "utf8");
+            for (const tag of html.match(/<link\b[^>]*>/gi) || []) {
+              if (!/rel=["'][^"']*(apple-touch-icon|icon)[^"']*["']/i.test(tag)) continue;
+              const found = tag.match(/href=(?:"([^"]+)"|'([^']+)')/i);
+              const href = found?.[1] ?? found?.[2];
+              if (href) candidates.push(href.replace(/&amp;/g, "&"));
+            }
+            candidates.sort((a, b) => Number(/apple-touch/i.test(b)) - Number(/apple-touch/i.test(a)));
+          }
+          for (const dir of ["public", "src/assets", "assets", "."]) {
+            for (const name of ["logo", "icon", "app-icon", "apple-touch-icon", "favicon"]) {
+              for (const ext of ["png", "svg", "webp", "jpg", "jpeg"]) candidates.push(`${dir}/${name}.${ext}`);
+            }
+          }
+          let input = null;
+          for (const ref of candidates) {
+            if (ref.startsWith("data:image/")) {
+              const m = ref.match(/^data:image\/(png|jpeg|webp|svg\+xml)(;base64)?,(.*)$/is);
+              if (!m) continue;
+              input = m[2] ? Buffer.from(m[3], "base64") : Buffer.from(decodeURIComponent(m[3]));
+              break;
+            }
+            if (/^[a-z]+:/i.test(ref) || ref.startsWith("//")) continue;
+            const clean = ref.split(/[?#]/)[0].replace(/^\.?\//, "");
+            if (!exts.test(clean) || clean.split("/").includes("..")) continue;
+            const file = [clean, path.join("public", clean)].find((p) => fs.existsSync(p) && fs.statSync(p).isFile());
+            if (file) { input = fs.readFileSync(file); break; }
+          }
+          if (!input) { console.log("No project logo found; default icon kept."); process.exit(0); }
+          const res = "android/app/src/main/res";
+          const sizes = { mdpi: 48, hdpi: 72, xhdpi: 96, xxhdpi: 144, xxxhdpi: 192 };
+          const render = (size) => sharp(input, { density: 512 }).resize(size, size, { fit: "contain", background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
+          for (const [dpi, size] of Object.entries(sizes)) {
+            const dir = `${res}/mipmap-${dpi}`;
+            fs.mkdirSync(dir, { recursive: true });
+            const full = await sharp({ create: { width: size, height: size, channels: 4, background: "#ffffff" } })
+              .composite([{ input: await render(Math.round(size * 0.86)), gravity: "center" }]).png().toBuffer();
+            fs.writeFileSync(`${dir}/ic_launcher.png`, full);
+            fs.writeFileSync(`${dir}/ic_launcher_round.png`, full);
+            const fg = Math.round(size * 2.25);
+            const foreground = await sharp({ create: { width: fg, height: fg, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+              .composite([{ input: await render(Math.round(fg * 0.6)), gravity: "center" }]).png().toBuffer();
+            fs.writeFileSync(`${dir}/ic_launcher_foreground.png`, foreground);
+          }
+          fs.mkdirSync(`${res}/values`, { recursive: true });
+          fs.writeFileSync(`${res}/values/ic_launcher_background.xml`, '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="ic_launcher_background">#FFFFFF</color>\n</resources>\n');
+          console.log("Project logo applied as Android launcher icon.");
+          NODE
+          # Declare common device features so Android can show its own Allow/Deny prompts.
+          # Features stay optional (required=false) so phones without them can still install.
+          node --input-type=module <<'NODE'
+          import fs from "node:fs";
+          const file = "android/app/src/main/AndroidManifest.xml";
+          let xml = fs.readFileSync(file, "utf8");
+          const permissions = [
+            "android.permission.INTERNET",
+            "android.permission.CAMERA",
+            "android.permission.RECORD_AUDIO",
+            "android.permission.MODIFY_AUDIO_SETTINGS",
+            "android.permission.ACCESS_COARSE_LOCATION",
+            "android.permission.ACCESS_FINE_LOCATION",
+            "android.permission.READ_MEDIA_IMAGES",
+            "android.permission.READ_MEDIA_VIDEO",
+          ];
+          const lines = permissions
+            .filter((name) => !xml.includes(`"${name}"`))
+            .map((name) => `    <uses-permission android:name="${name}" />`);
+          if (!xml.includes("READ_EXTERNAL_STORAGE")) lines.push('    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />');
+          for (const feature of ["android.hardware.camera", "android.hardware.camera.autofocus", "android.hardware.microphone", "android.hardware.location.gps"]) {
+            if (!xml.includes(`"${feature}"`)) lines.push(`    <uses-feature android:name="${feature}" android:required="false" />`);
+          }
+          xml = xml.replace("</manifest>", `${lines.join("\n")}\n</manifest>`);
+          fs.writeFileSync(file, xml);
+          NODE
           npx cap sync android
           echo "" >> android/app/build.gradle
           echo "configurations.all {" >> android/app/build.gradle
@@ -78,14 +193,53 @@ jobs:
           echo "        force 'org.jetbrains.kotlin:kotlin-stdlib-jdk8:1.8.22'" >> android/app/build.gradle
           echo "    }" >> android/app/build.gradle
           echo "}" >> android/app/build.gradle
+          # Play Store needs a higher versionCode for every update; minutes since epoch always increase.
+          sed -i -E "s/versionCode [0-9]+/versionCode $(( $(date +%s) / 60 ))/" android/app/build.gradle
           cd android && chmod +x gradlew && ./gradlew assembleDebug
+      - name: Build signed Play Store bundle (AAB)
+        # Optional: the APK is still delivered if STY AI has no release key for this project yet.
+        continue-on-error: true
+        working-directory: app
+        run: |
+          set -e
+          curl -fsS -X POST "${{ inputs.webhook_url }}" -H "x-apk-token: ${{ inputs.webhook_token }}" \
+            -F project_id=${{ inputs.project_id }} -F build_id=${{ inputs.build_id }} -F action=keystore -o "$RUNNER_TEMP/ks.json" || {
+            # First Play Store build for this project: create its permanent release key once and store it in STY AI.
+            SP=$(openssl rand -hex 24); echo "::add-mask::$SP"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/new.jks" -storetype PKCS12 -alias release -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$SP" -keypass "$SP" -dname "CN=STY AI App, O=STY AI" >/dev/null
+            curl -fsS -X POST "${{ inputs.webhook_url }}" -H "x-apk-token: ${{ inputs.webhook_token }}" \
+              -F project_id=${{ inputs.project_id }} -F build_id=${{ inputs.build_id }} -F action=save_keystore \
+              -F "keystore=@$RUNNER_TEMP/new.jks" -F store_password="$SP" -F key_password="$SP" -F key_alias=release -o "$RUNNER_TEMP/ks.json"
+            rm -f "$RUNNER_TEMP/new.jks"
+          }
+          node <<'NODE'
+          const fs = require("fs");
+          const k = JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP + "/ks.json", "utf8"));
+          if (!k.keystore_b64 || !k.store_password || !k.key_alias || !k.key_password) throw new Error("No release key");
+          for (const v of [k.store_password, k.key_password]) console.log(`::add-mask::${v}`);
+          fs.writeFileSync(process.env.RUNNER_TEMP + "/release.jks", Buffer.from(k.keystore_b64, "base64"));
+          fs.appendFileSync(process.env.GITHUB_ENV, `KS_PASS=${k.store_password}\nKEY_PASS=${k.key_password}\nKEY_ALIAS=${k.key_alias}\n`);
+          NODE
+          rm -f "$RUNNER_TEMP/ks.json"
+      - name: Sign AAB
+        continue-on-error: true
+        if: env.KS_PASS != ''
+        working-directory: app/android
+        run: |
+          ./gradlew bundleRelease
+          jarsigner -keystore "$RUNNER_TEMP/release.jks" -storepass "$KS_PASS" -keypass "$KEY_PASS" \
+            app/build/outputs/bundle/release/app-release.aab "$KEY_ALIAS"
+          jarsigner -verify app/build/outputs/bundle/release/app-release.aab
+          rm -f "$RUNNER_TEMP/release.jks"
       - name: Upload APK to STY AI
         if: success()
         run: |
           curl -fsS -X POST "${{ inputs.webhook_url }}" \
             -H "x-apk-token: ${{ inputs.webhook_token }}" \
             -F project_id=${{ inputs.project_id }} -F build_id=${{ inputs.build_id }} \
-            -F "apk=@app/android/app/build/outputs/apk/debug/app-debug.apk;filename=app.apk"
+            -F "apk=@app/android/app/build/outputs/apk/debug/app-debug.apk;filename=app.apk" \
+            $( [ -s app/android/app/build/outputs/bundle/release/app-release.aab ] && echo "-F aab=@app/android/app/build/outputs/bundle/release/app-release.aab;filename=app.aab" )
       - name: Report failure
         if: failure()
         run: |
